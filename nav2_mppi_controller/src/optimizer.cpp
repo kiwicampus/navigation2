@@ -310,6 +310,16 @@ void Optimizer::setOffset(double controller_period)
 
 void Optimizer::reset(bool reset_dynamic_speed_limits)
 {
+  resetState(reset_dynamic_speed_limits);
+  trajectory_validator_->initialize(
+    parent_, name_ + ".TrajectoryValidator",
+    costmap_ros_, parameters_handler_, tf_buffer_, settings_);
+
+  RCLCPP_INFO(logger_, "Optimizer reset");
+}
+
+void Optimizer::resetState(bool reset_dynamic_speed_limits)
+{
   state_.reset(settings_.batch_size, settings_.time_steps);
   control_sequence_.reset(settings_.time_steps);
   control_history_[0] = {0.0f, 0.0f, 0.0f};
@@ -331,11 +341,6 @@ void Optimizer::reset(bool reset_dynamic_speed_limits)
     settings_.model_delay_vx, settings_.model_delay_vy, settings_.model_delay_wz,
     settings_.clamp_raw_controls);
   motion_model_->clearCommandHistory();
-  trajectory_validator_->initialize(
-    parent_, name_ + ".TrajectoryValidator",
-    costmap_ros_, parameters_handler_, tf_buffer_, settings_);
-
-  RCLCPP_INFO(logger_, "Optimizer reset");
 }
 
 bool Optimizer::isHolonomic() const
@@ -433,7 +438,10 @@ bool Optimizer::fallback(bool fail)
     return false;
   }
 
-  reset(false /*Don't reset zone-based speed limits after fallback*/);
+  // fallback() runs inside computeVelocityCommands() with the parameters lock held, so only
+  // the optimizer state is reset here: re-initializing the trajectory validator reads node
+  // parameters and would deadlock against a concurrent dynamic parameter update.
+  resetState(false /*Don't reset zone-based speed limits after fallback*/);
 
   if (++fallback_count_ > settings_.retry_attempt_limit) {
     fallback_count_ = 0;

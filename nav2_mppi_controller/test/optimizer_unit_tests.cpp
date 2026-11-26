@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <future>
+#include <mutex>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -1235,6 +1238,78 @@ TEST(OptimizerTests, InterIterationConstraintsTests)
   optimizer_tester.applyControlSequenceInterIterationConstraintsWrapper();
   // upper_bound = 0.5 + controller_period * ax_max = 0.5 + 0.025 * 2.0 = 0.55
   EXPECT_NEAR(seq.vx(0), 0.55f, 1e-6);
+}
+
+// Regression test for a lock-order inversion between the control thread and the
+// node's parameter service:
+//  - Control thread: computeVelocityCommands() holds the MPPI parameters lock and, when
+//    the optimizer fails, fallback() -> reset() runs. reset() must not touch the node's
+//    parameters (declare/get), as that needs rclcpp's internal parameters mutex.
+//  - Executor thread: set_parameters() holds rclcpp's parameters mutex and its post-set
+//    callback (ParametersHandler::updateParametersCallback) waits for the MPPI lock.
+// If reset() touches node parameters, both threads wait on each other forever: the
+// controller stops taking goals and the lifecycle manager drops nav2 on bond timeout.
+TEST(OptimizerTests, FallbackDoesNotDeadlockWithConcurrentParameterUpdate)
+{
+  using namespace std::chrono_literals;
+  auto node = std::make_shared<nav2::LifecycleNode>("my_node");
+  OptimizerTester optimizer_tester;
+  node->declare_parameter("controller_frequency", rclcpp::ParameterValue(30.0));
+  node->declare_parameter("mppic.batch_size", rclcpp::ParameterValue(1000));
+  node->declare_parameter("mppic.time_steps", rclcpp::ParameterValue(50));
+  node->declare_parameter("mppic.retry_attempt_limit", rclcpp::ParameterValue(1000));
+  node->declare_parameter(
+    "mppic.diff_drive.plugin", rclcpp::ParameterValue("mppi::DiffDriveMotionModel"));
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "dummy_costmap", "", true);
+  std::string name = "mppic";
+  ParametersHandler param_handler(node, name);
+  rclcpp_lifecycle::State lstate;
+  costmap_ros->on_configure(lstate);
+  auto tf_buffer = nav2::create_transform_buffer(node);
+  optimizer_tester.initialize(node, "mppic", costmap_ros, tf_buffer, &param_handler);
+  param_handler.start();
+
+  // Signals once a set_parameters() call is inside rclcpp's parameter critical section
+  std::promise<void> inside_set_parameters;
+  std::atomic<bool> signaled{false};
+  auto on_set_handle = node->add_on_set_parameters_callback(
+    [&](const std::vector<rclcpp::Parameter> &) {
+      if (!signaled.exchange(true)) {
+        inside_set_parameters.set_value();
+      }
+      rcl_interfaces::msg::SetParametersResult result;
+      result.successful = true;
+      return result;
+    });
+
+  // 1. Control thread role: hold the MPPI parameters lock, as computeVelocityCommands() does
+  std::unique_lock<std::mutex> param_lock(*param_handler.getLock());
+
+  // 2. Executor role: a concurrent dynamic parameter update on the controller
+  auto setter = std::async(
+    std::launch::async, [&]() {
+      node->set_parameters({rclcpp::Parameter("mppic.vx_max", 0.35)});
+    });
+  ASSERT_EQ(
+    inside_set_parameters.get_future().wait_for(2s), std::future_status::ready);
+
+  // 3. Optimizer failure path executed while the MPPI parameters lock is held
+  auto fallback = std::async(
+    std::launch::async, [&]() {
+      optimizer_tester.fallbackWrapper(true);
+    });
+  const bool fallback_finished = fallback.wait_for(3s) == std::future_status::ready;
+
+  // Release the lock so both threads can finish even if they were deadlocked
+  param_lock.unlock();
+  setter.wait();
+  fallback.wait();
+  node->remove_on_set_parameters_callback(on_set_handle.get());
+
+  EXPECT_TRUE(fallback_finished) <<
+    "Optimizer::fallback() blocked while the MPPI parameters lock was held and a "
+    "parameter update was in progress: reset() must not touch node parameters";
 }
 
 int main(int argc, char ** argv)
