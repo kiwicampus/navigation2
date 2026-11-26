@@ -291,6 +291,13 @@ protected:
   void setOffset(double controller_period);
 
   /**
+   * @brief Reset the optimizer state to initial conditions without touching node parameters,
+   * so it is safe to call while the parameters lock is held (e.g. from the control loop)
+   * @param Whether to reset the constraints to its base values
+   */
+  void resetState(bool reset_dynamic_speed_limits = true);
+
+  /**
    * @brief Perform fallback behavior to try to recover from a set of trajectories in collision
    * @param fail Whether the system failed to recover from
    */
