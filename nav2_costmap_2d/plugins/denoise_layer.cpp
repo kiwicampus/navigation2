@@ -40,33 +40,91 @@ DenoiseLayer::onInitialize()
   const int group_connectivity_type_param = node->declare_or_get_parameter(
     name_ + "." + "group_connectivity_type", 8);
 
-  if (minimal_group_size_param <= 1) {
-    RCLCPP_WARN(
-      logger_,
-      "DenoiseLayer::onInitialize(): param minimal_group_size: %i."
-      " A value of 1 or less means that all map cells will be left as they are.",
-      minimal_group_size_param);
-    minimal_group_size_ = 1;
-  } else {
-    minimal_group_size_ = static_cast<size_t>(minimal_group_size_param);
-  }
-
-  if (group_connectivity_type_param == 4) {
-    group_connectivity_type_ = ConnectivityType::Way4;
-  } else {
-    group_connectivity_type_ = ConnectivityType::Way8;
-
-    if (group_connectivity_type_param != 8) {
-      RCLCPP_WARN(
-        logger_, "DenoiseLayer::onInitialize(): param group_connectivity_type: %i."
-        " Possible values are  4 (neighbors pixels are connected horizontally and vertically) "
-        "or 8 (neighbors pixels are connected horizontally, vertically and diagonally)."
-        "The default value 8 will be used",
-        group_connectivity_type_param);
-    }
-  }
+  setMinimalGroupSize(minimal_group_size_param);
+  setGroupConnectivityType(group_connectivity_type_param);
 
   setCurrent(true);
+}
+
+void
+DenoiseLayer::setMinimalGroupSize(int value)
+{
+  if (value <= 1) {
+    RCLCPP_WARN(
+      logger_,
+      "DenoiseLayer: param minimal_group_size: %i."
+      " A value of 1 or less means that all map cells will be left as they are.",
+      value);
+    minimal_group_size_ = 1;
+  } else {
+    minimal_group_size_ = static_cast<size_t>(value);
+  }
+}
+
+void
+DenoiseLayer::setGroupConnectivityType(int value)
+{
+  if (value == 4) {
+    group_connectivity_type_ = ConnectivityType::Way4;
+    return;
+  }
+  group_connectivity_type_ = ConnectivityType::Way8;
+  if (value != 8) {
+    RCLCPP_WARN(
+      logger_, "DenoiseLayer: param group_connectivity_type: %i."
+      " Possible values are  4 (neighbors pixels are connected horizontally and vertically) "
+      "or 8 (neighbors pixels are connected horizontally, vertically and diagonally)."
+      "The default value 8 will be used",
+      value);
+  }
+}
+
+void
+DenoiseLayer::activate()
+{
+  auto node = node_.lock();
+  if (!node) {
+    throw std::runtime_error("DenoiseLayer::activate: Failed to lock node");
+  }
+  post_set_params_handler_ = node->add_post_set_parameters_callback(
+    std::bind(
+      &DenoiseLayer::updateParametersCallback,
+      this, std::placeholders::_1));
+}
+
+void
+DenoiseLayer::deactivate()
+{
+  auto node = node_.lock();
+  if (post_set_params_handler_ && node) {
+    node->remove_post_set_parameters_callback(post_set_params_handler_.get());
+  }
+  post_set_params_handler_.reset();
+}
+
+void
+DenoiseLayer::updateParametersCallback(const std::vector<rclcpp::Parameter> & parameters)
+{
+  // No lock: DenoiseLayer derives from Layer, not CostmapLayer, so it has no
+  // costmap of its own to guard, and the values below are plain scalars.
+  for (const auto & parameter : parameters) {
+    const auto & param_type = parameter.get_type();
+    const auto & param_name = parameter.get_name();
+    if (param_name.find(name_ + ".") != 0) {
+      continue;
+    }
+    if (param_type == rcl_interfaces::msg::ParameterType::PARAMETER_BOOL) {
+      if (param_name == name_ + "." + "enabled") {
+        enabled_ = parameter.as_bool();
+      }
+    } else if (param_type == rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER) {
+      if (param_name == name_ + "." + "minimal_group_size") {
+        setMinimalGroupSize(static_cast<int>(parameter.as_int()));
+      } else if (param_name == name_ + "." + "group_connectivity_type") {
+        setGroupConnectivityType(static_cast<int>(parameter.as_int()));
+      }
+    }
+  }
 }
 
 void

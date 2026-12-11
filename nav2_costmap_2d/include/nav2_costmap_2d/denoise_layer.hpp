@@ -15,8 +15,11 @@
 #ifndef NAV2_COSTMAP_2D__DENOISE_LAYER_HPP_
 #define NAV2_COSTMAP_2D__DENOISE_LAYER_HPP_
 
+#include <vector>
+
 #include "nav2_costmap_2d/layer.hpp"
 #include "nav2_costmap_2d/denoise/image_processing.hpp"
+#include "rclcpp/parameter.hpp"
 
 namespace nav2_costmap_2d
 {
@@ -37,6 +40,16 @@ public:
    * @brief Reset this layer
    */
   void reset() override;
+
+  /**
+   * @brief Registers the dynamic parameters callback
+   */
+  void activate() override;
+
+  /**
+   * @brief Removes the dynamic parameters callback
+   */
+  void deactivate() override;
 
   /**
    * @brief Reports that no clearing operation is required
@@ -113,7 +126,25 @@ private:
    */
   bool isBackground(uint8_t pixel) const;
 
+  /**
+   * @brief Stores minimal_group_size, clamping values below 2 to 1 (filter off)
+   */
+  void setMinimalGroupSize(int value);
+
+  /**
+   * @brief Stores group_connectivity_type; anything other than 4 falls back to 8
+   */
+  void setGroupConnectivityType(int value);
+
+  /**
+   * @brief Applies enabled, minimal_group_size and group_connectivity_type at runtime
+   * @param parameters list of changed parameters
+   */
+  void updateParametersCallback(const std::vector<rclcpp::Parameter> & parameters);
+
 private:
+  // Applies dynamic parameter updates after they are set
+  rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr post_set_params_handler_;
   // The border value of group size. Groups of this and larger size will be kept
   size_t minimal_group_size_{};
   // Pixels connectivity type. Determines how pixels belonging to the same group can be arranged

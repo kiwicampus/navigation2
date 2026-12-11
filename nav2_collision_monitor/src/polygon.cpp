@@ -15,6 +15,7 @@
 #include "nav2_collision_monitor/polygon.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <utility>
 
@@ -43,7 +44,7 @@ Polygon::Polygon(
   slowdown_ratio_(0.0), linear_limit_(0.0), angular_limit_(0.0),
   footprint_sub_(nullptr), tf_buffer_(tf_buffer),
   base_frame_id_(base_frame_id), transform_tolerance_(transform_tolerance),
-  node_clock_(nullptr)
+  node_clock_(nullptr), visualize_sweep_(false)
 {
   RCLCPP_INFO(logger_, "[%s]: Creating Polygon", polygon_name_.c_str());
 }
@@ -53,6 +54,7 @@ Polygon::~Polygon()
   RCLCPP_INFO(logger_, "[%s]: Destroying Polygon", polygon_name_.c_str());
   polygon_sub_.reset();
   polygon_pub_.reset();
+  sweep_pub_.reset();
   poly_.clear();
   node_clock_.reset();
   auto node = node_.lock();
@@ -110,6 +112,16 @@ bool Polygon::configure()
       polygon_pub_topic, polygon_qos);
   }
 
+  if (visualize_sweep_) {
+    // polygon_pub_topic is the shape at rest; this is the ground it sweeps.
+    // polygon_pub_topic is only read when visualize is set, so fall back to its default.
+    const std::string sweep_topic =
+      (polygon_pub_topic.empty() ? polygon_name_ : polygon_pub_topic) + "_swept";
+    rclcpp::QoS sweep_qos(rclcpp::KeepLast(1));
+    sweep_pub_ = node->create_publisher<visualization_msgs::msg::MarkerArray>(
+      sweep_topic, sweep_qos);
+  }
+
   // Add callback for dynamic parameters
   post_set_params_handler_ = node->add_post_set_parameters_callback(
     std::bind(
@@ -130,12 +142,18 @@ void Polygon::activate()
   if (visualize_) {
     polygon_pub_->on_activate();
   }
+  if (visualize_sweep_) {
+    sweep_pub_->on_activate();
+  }
 }
 
 void Polygon::deactivate()
 {
   if (visualize_) {
     polygon_pub_->on_deactivate();
+  }
+  if (visualize_sweep_) {
+    sweep_pub_->on_deactivate();
   }
 }
 
@@ -365,9 +383,19 @@ double Polygon::getCollisionTime(
   // Array of points transformed to the frame concerned with pose on each simulation step
   std::vector<Point> points_transformed = collision_points;
 
+  // Cleared before the static check can return, so a stale sweep is never
+  // redrawn. Empty then means "not simulated this cycle".
+  if (visualize_sweep_) {
+    sweep_poses_.clear();
+  }
+
   // Check static polygon
   if (getPointsInside(collision_points, out_triggering_points) >= min_points_) {
     return 0.0;
+  }
+
+  if (visualize_sweep_) {
+    sweep_poses_.push_back(pose);
   }
 
   // Robot movement simulation
@@ -375,6 +403,9 @@ double Polygon::getCollisionTime(
     // Shift the robot pose towards to the vel during simulation_time_step_ time interval
     // NOTE: vel is changing during the simulation
     projectState(simulation_time_step_, pose, vel);
+    if (visualize_sweep_) {
+      sweep_poses_.push_back(pose);
+    }
     // Transform collision_points to the frame concerned with current robot pose
     points_transformed = collision_points;
     transformPoints(pose, points_transformed);
@@ -408,6 +439,60 @@ void Polygon::publish()
   polygon_.header.stamp = node->now();
   auto msg = std::make_unique<geometry_msgs::msg::PolygonStamped>(polygon_);
   polygon_pub_->publish(std::move(msg));
+
+  publishSweep();
+}
+
+void Polygon::publishSweep()
+{
+  if (!visualize_sweep_ || sweep_poses_.empty()) {
+    return;
+  }
+
+  auto node = node_.lock();
+  if (!node) {
+    throw std::runtime_error{"Failed to lock node"};
+  }
+
+  const rclcpp::Time stamp = node->now();
+  auto markers = std::make_unique<visualization_msgs::msg::MarkerArray>();
+  int id = 0;
+  for (const Pose & pose : sweep_poses_) {
+    visualization_msgs::msg::Marker marker;
+    marker.header.frame_id = base_frame_id_;
+    marker.header.stamp = stamp;
+    marker.ns = "swept_polygon";
+    marker.id = id++;
+    marker.type = visualization_msgs::msg::Marker::LINE_STRIP;
+    marker.action = visualization_msgs::msg::Marker::ADD;
+    marker.scale.x = 0.01;
+    // Alpha mirrors the speed the monitor would allow here: solid is a near-stop,
+    // faint barely slows down. The loop projects before it evaluates, so the step
+    // reporting `time` is drawn one index later.
+    const double collision_time =
+      marker.id > 1 ? (marker.id - 1) * simulation_time_step_ : 0.0;
+    const double change_ratio =
+      time_before_collision_ > 0.0 ? collision_time / time_before_collision_ : 0.0;
+    marker.color.r = 1.0;
+    marker.color.g = 0.8;
+    marker.color.a = std::max(1.0 - change_ratio, 0.15);
+    marker.pose.orientation.w = 1.0;
+    // The simulation moves the robot, not the polygon: step k is the outline at
+    // that step's pose.
+    const double cos_theta = std::cos(pose.theta);
+    const double sin_theta = std::sin(pose.theta);
+    for (const Point & p : poly_) {
+      geometry_msgs::msg::Point point;
+      point.x = pose.x + p.x * cos_theta - p.y * sin_theta;
+      point.y = pose.y + p.x * sin_theta + p.y * cos_theta;
+      marker.points.push_back(point);
+    }
+    if (!marker.points.empty()) {
+      marker.points.push_back(marker.points.front());
+    }
+    markers->markers.push_back(marker);
+  }
+  sweep_pub_->publish(std::move(markers));
 }
 
 bool Polygon::getCommonParameters(
@@ -483,6 +568,8 @@ bool Polygon::getCommonParameters(
         polygon_name_ + ".time_before_collision", 2.0);
       simulation_time_step_ = node->declare_or_get_parameter(
         polygon_name_ + ".simulation_time_step", 0.1);
+      visualize_sweep_ = node->declare_or_get_parameter(
+        polygon_name_ + ".visualize_sweep", false);
     }
 
     visualize_ = node->declare_or_get_parameter(polygon_name_ + ".visualize", false);
@@ -646,10 +733,36 @@ void Polygon::updatePolygon(geometry_msgs::msg::PolygonStamped::ConstSharedPtr m
 }
 
 rcl_interfaces::msg::SetParametersResult Polygon::validateParameterUpdatesCallback(
-  const std::vector<rclcpp::Parameter> & /*parameters*/)
+  const std::vector<rclcpp::Parameter> & parameters)
 {
   rcl_interfaces::msg::SetParametersResult result;
   result.successful = true;
+  // time_before_collision and simulation_time_step are declared only for APPROACH polygons
+  if (action_type_ != APPROACH) {
+    return result;
+  }
+  for (const auto & parameter : parameters) {
+    const auto & param_name = parameter.get_name();
+    if (parameter.get_type() != rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE) {
+      continue;
+    }
+    if (param_name == polygon_name_ + "." + "time_before_collision" &&
+      parameter.as_double() <= 0.0)
+    {
+      // CollisionMonitor divides by it.
+      result.successful = false;
+      result.reason = polygon_name_ + ".time_before_collision must be > 0";
+      return result;
+    }
+    if (param_name == polygon_name_ + "." + "simulation_time_step" &&
+      parameter.as_double() <= 0.0)
+    {
+      // A non-positive step never advances the simulation loop.
+      result.successful = false;
+      result.reason = polygon_name_ + ".simulation_time_step must be > 0";
+      return result;
+    }
+  }
   return result;
 }
 
@@ -691,6 +804,17 @@ void Polygon::updateParametersCallback(
         }
         release_consecutive_points_ = value;
         resetTriggerState();
+      }
+    }
+
+    // Validated in validateParameterUpdatesCallback; only APPROACH polygons declare them.
+    if (param_type == rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE &&
+      action_type_ == APPROACH)
+    {
+      if (param_name == polygon_name_ + "." + "time_before_collision") {
+        time_before_collision_ = parameter.as_double();
+      } else if (param_name == polygon_name_ + "." + "simulation_time_step") {
+        simulation_time_step_ = parameter.as_double();
       }
     }
   }

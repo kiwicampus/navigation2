@@ -475,6 +475,67 @@ TEST_F(DenoiseLayerTester, initializeDefault) {
     std::make_tuple(true, ConnectivityType::Way8, 2));
 }
 
+TEST_F(DenoiseLayerTester, dynamicParametersAfterActivate) {
+  auto node = std::make_shared<nav2::LifecycleNode>("test_node");
+  auto layer = constructLayer(node);
+
+  DenoiseLayerTester::initialize(*layer);
+  layer->activate();
+  ASSERT_EQ(
+    DenoiseLayerTester::getParameters(*layer),
+    std::make_tuple(true, ConnectivityType::Way8, 2));
+
+  // Set once the layer is already running: the values have to follow without
+  // another onInitialize().
+  node->set_parameter(
+    rclcpp::Parameter(layer->getFullName("minimal_group_size"), rclcpp::ParameterValue(5)));
+  node->set_parameter(
+    rclcpp::Parameter(layer->getFullName("group_connectivity_type"), rclcpp::ParameterValue(4)));
+  node->set_parameter(
+    rclcpp::Parameter(layer->getFullName("enabled"), rclcpp::ParameterValue(false)));
+
+  ASSERT_EQ(
+    DenoiseLayerTester::getParameters(*layer),
+    std::make_tuple(false, ConnectivityType::Way4, 5));
+  layer->deactivate();
+}
+
+TEST_F(DenoiseLayerTester, dynamicParametersOutOfRange) {
+  auto node = std::make_shared<nav2::LifecycleNode>("test_node");
+  auto layer = constructLayer(node);
+
+  DenoiseLayerTester::initialize(*layer);
+  layer->activate();
+
+  // Same normalization onInitialize() applies: a group size below 2 leaves every
+  // cell alone, and any connectivity other than 4 falls back to 8.
+  node->set_parameter(
+    rclcpp::Parameter(layer->getFullName("minimal_group_size"), rclcpp::ParameterValue(0)));
+  node->set_parameter(
+    rclcpp::Parameter(layer->getFullName("group_connectivity_type"), rclcpp::ParameterValue(7)));
+
+  ASSERT_EQ(
+    DenoiseLayerTester::getParameters(*layer),
+    std::make_tuple(true, ConnectivityType::Way8, 1));
+  layer->deactivate();
+}
+
+TEST_F(DenoiseLayerTester, dynamicParametersIgnoredWhileInactive) {
+  auto node = std::make_shared<nav2::LifecycleNode>("test_node");
+  auto layer = constructLayer(node);
+
+  DenoiseLayerTester::initialize(*layer);
+  layer->activate();
+  layer->deactivate();
+
+  node->set_parameter(
+    rclcpp::Parameter(layer->getFullName("minimal_group_size"), rclcpp::ParameterValue(5)));
+
+  ASSERT_EQ(
+    DenoiseLayerTester::getParameters(*layer),
+    std::make_tuple(true, ConnectivityType::Way8, 2));
+}
+
 TEST_F(DenoiseLayerTester, initializeCustom) {
   auto node = std::make_shared<nav2::LifecycleNode>("test_node");
   auto layer = constructLayer(node);

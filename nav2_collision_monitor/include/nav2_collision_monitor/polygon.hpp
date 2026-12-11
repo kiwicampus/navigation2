@@ -25,6 +25,7 @@
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
 #include "rclcpp/parameter.hpp"
 #include "geometry_msgs/msg/polygon_stamped.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
 
 #include "tf2/time.hpp"
 #include "nav2_ros_common/tf2_factories.hpp"
@@ -222,6 +223,10 @@ public:
 
 private:
   bool isTriggeredInternal(int points_inside);
+  /**
+   * @brief Publishes the area the approach simulation swept on the last cycle
+   */
+  void publishSweep();
 
 protected:
   /**
@@ -364,10 +369,16 @@ protected:
   // Visualization
   /// @brief Whether to publish the polygon
   bool visualize_;
+  /// @brief Whether to publish the area the approach action actually sweeps
+  bool visualize_sweep_;
   /// @brief Polygon, used for: 1. visualization; 2. storing latest dynamic polygon message
   geometry_msgs::msg::PolygonStamped polygon_;
   /// @brief Polygon publisher for visualization purposes
   nav2::Publisher<geometry_msgs::msg::PolygonStamped>::SharedPtr polygon_pub_;
+  /// @brief Publisher of the swept area, one marker per simulation step
+  nav2::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr sweep_pub_;
+  /// @brief Robot poses from the last getCollisionTime(); mutable for use in that const method
+  mutable std::vector<Pose> sweep_poses_;
 
   /// @brief Polygon points (vertices) in a base_frame_id_
   std::vector<Point> poly_;
